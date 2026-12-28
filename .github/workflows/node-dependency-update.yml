@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: true
+      min-release-age-days:
+        description: 'Only install package versions published at least this many days ago (supply-chain protection)'
+        required: false
+        type: number
+        default: 7
       reviewers:
         description: 'Comma-separated list of reviewers (optional)'
         required: false
@@ -42,6 +47,8 @@ jobs:
   update-dependencies:
     name: Update Dependencies
     runs-on: ubuntu-latest
+    env:
+      MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
 
     steps:
       - name: Checkout code
@@ -56,16 +63,19 @@ jobs:
           node-version: ${{ inputs.node-version }}
 
       - name: Install npm-check-updates
-        run: npm install -g npm-check-updates
+        run: |
+          npm install -g --ignore-scripts \
+            --before="$(date -u -d "$MIN_RELEASE_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)" \
+            npm-check-updates@23
 
       - name: Check for updates
         id: check-updates
         working-directory: ${{ inputs.working-directory }}
         run: |
           echo "Checking for ${{ inputs.update-target }} updates..."
-          UPDATES=$(ncu --target=${{ inputs.update-target }} 2>/dev/null || true)
+          UPDATES=$(ncu --target=${{ inputs.update-target }} --cooldown "$MIN_RELEASE_AGE_DAYS" 2>/dev/null || true)
 
-          if echo "$UPDATES" | grep -q "All dependencies match"; then
+          if echo "$UPDATES" | grep -qE "All dependencies( not in cooldown)? match"; then
             echo "has_updates=false" >> $GITHUB_OUTPUT
             echo "No updates available"
           else
@@ -78,8 +88,11 @@ jobs:
         if: steps.check-updates.outputs.has_updates == 'true'
         working-directory: ${{ inputs.working-directory }}
         run: |
-          ncu -u --target=${{ inputs.update-target }}
-          npm install
+          ncu -u --target=${{ inputs.update-target }} --cooldown "$MIN_RELEASE_AGE_DAYS"
+          # --before applies the same age limit to indirect dependencies.
+          # --ignore-scripts: no package code runs in this job, which holds a write token.
+          npm install --ignore-scripts \
+            --before="$(date -u -d "$MIN_RELEASE_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Get update summary
         if: steps.check-updates.outputs.has_updates == 'true'
@@ -112,7 +125,7 @@ jobs:
           body: |
             ## Automated Dependency Update
 
-            This PR updates dependencies to their latest **${{ inputs.update-target }}** versions.
+            This PR updates dependencies to their latest **${{ inputs.update-target }}** versions that are at least **${{ inputs.min-release-age-days }} days** old.
 
             ### Updated packages
             ```json
@@ -120,8 +133,8 @@ jobs:
             ```
 
             ### What's changed
-            - Updated using `ncu -u --target=${{ inputs.update-target }}`
-            - Ran `npm install` to update lockfile
+            - Updated using `ncu -u --target=${{ inputs.update-target }} --cooldown ${{ inputs.min-release-age-days }}`
+            - Ran `npm install --ignore-scripts --before=<${{ inputs.min-release-age-days }} days ago>` to update lockfile
 
             ---
             *This PR was automatically created by the dependency update workflow.*
